@@ -128,6 +128,10 @@ public class MainActivity extends Activity {
         ));
 
         setContentView(root);
+        // Layar penuh diterapkan setelah decor view terpasang (aman di semua perangkat).
+        if (fullscreen) {
+            applyFullscreenFlags();
+        }
         configureWebView();
         requestInitialRuntimePermissions();
         loadInitialContent();
@@ -227,8 +231,17 @@ public class MainActivity extends Activity {
             setRequestedOrientation(ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE);
         }
         if (fullscreen) {
-            // Layar penuh sampai atas: gambar di belakang status bar & notch,
-            // lalu sembunyikan system bar agar tidak ada sisa ruang di atas.
+            applyFullscreenFlags();
+        }
+    }
+
+    /* Dijalankan SETELAH setContentView: decor view sudah terpasang, sehingga
+       getInsetsController() tidak null dan setDecorFitsSystemWindows() aman.
+       Semua dibungkus try-catch supaya kesalahan API layar penuh di perangkat
+       tertentu tidak pernah membuat aplikasi berhenti (force close). */
+    private void applyFullscreenFlags() {
+        try {
+            // Layar penuh sampai atas: gambar di belakang status bar & notch.
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
                 WindowManager.LayoutParams lp = getWindow().getAttributes();
                 lp.layoutInDisplayCutoutMode =
@@ -254,6 +267,9 @@ public class MainActivity extends Activity {
                                 | View.SYSTEM_UI_FLAG_FULLSCREEN
                 );
             }
+        } catch (Throwable ignored) {
+            // Perangkat tidak mendukung salah satu API di atas: aplikasi tetap
+            // berjalan normal tanpa layar penuh, bukan berhenti.
         }
     }
 
