@@ -83,6 +83,9 @@ public class MainActivity extends Activity {
     private String mainFile = "index.html";
     private boolean openExternalLinks = false;
     private boolean enableZoom = true;
+    /* Cache runtime: bila aktif, website dimuat dari internet pada pembukaan
+       pertama lalu disimpan ke cache WebView; pembukaan berikutnya memakai cache. */
+    private boolean runtimeCache = false;
     private boolean fullscreen = false;
     private String orientation = "unspecified";
     private final Set<String> declaredPermissions = new HashSet<>();
@@ -202,6 +205,7 @@ public class MainActivity extends Activity {
             mainFile = json.optString("mainFile", mainFile);
             openExternalLinks = json.optBoolean("openExternalLinks", openExternalLinks);
             enableZoom = json.optBoolean("enableZoom", enableZoom);
+            runtimeCache = json.optBoolean("runtimeCache", runtimeCache);
             fullscreen = json.optBoolean("fullscreen", fullscreen);
             orientation = json.optString("orientation", orientation);
 
@@ -272,14 +276,19 @@ public class MainActivity extends Activity {
         settings.setDisplayZoomControls(false);
         settings.setMixedContentMode(WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE);
 
-        /* Cache runtime: pembukaan pertama memakai jaringan/cache normal,
-           lalu WebView menyimpan respons; pembukaan berikutnya memakai cache
-           lebih dulu (LOAD_CACHE_ELSE_NETWORK) agar offline tetap bisa dibuka. */
-        boolean firstOpen = !prefs.getBoolean(KEY_FIRST_OPEN, false);
-        if (firstOpen && "link".equalsIgnoreCase(sourceType)) {
-            settings.setCacheMode(WebSettings.LOAD_DEFAULT);
+        /* Cache runtime (opsional, diaktifkan dari UI Web To Apk):
+           - Pembukaan pertama  -> LOAD_DEFAULT (ambil dari internet, WebView menyimpan)
+           - Pembukaan berikutnya -> LOAD_CACHE_ELSE_NETWORK (pakai cache dulu)
+           Bila runtimeCache mati, WebView memakai perilaku default (LOAD_DEFAULT). */
+        if (runtimeCache && "link".equalsIgnoreCase(sourceType)) {
+            boolean firstOpen = !prefs.getBoolean(KEY_FIRST_OPEN, false);
+            if (firstOpen) {
+                settings.setCacheMode(WebSettings.LOAD_DEFAULT);
+            } else {
+                settings.setCacheMode(WebSettings.LOAD_CACHE_ELSE_NETWORK);
+            }
         } else {
-            settings.setCacheMode(WebSettings.LOAD_CACHE_ELSE_NETWORK);
+            settings.setCacheMode(WebSettings.LOAD_DEFAULT);
         }
         // setAppCacheEnabled() sudah DIHAPUS dari Android SDK 34 (API 34),
         // jadi HTML5 App Cache tidak dipakai lagi. Cache HTTP WebView tetap
@@ -308,7 +317,8 @@ public class MainActivity extends Activity {
             public void onPageFinished(WebView view, String url) {
                 super.onPageFinished(view, url);
                 // Tandai sudah pernah buka agar berikutnya memakai cache lebih dulu
-                if ("link".equalsIgnoreCase(sourceType) && url != null && !url.startsWith("file")) {
+                if (runtimeCache && "link".equalsIgnoreCase(sourceType)
+                        && url != null && !url.startsWith("file")) {
                     prefs.edit().putBoolean(KEY_FIRST_OPEN, true).apply();
                     // Beralih ke mode cache-first untuk kunjungan berikutnya
                     view.getSettings().setCacheMode(WebSettings.LOAD_CACHE_ELSE_NETWORK);
@@ -321,13 +331,12 @@ public class MainActivity extends Activity {
                                         WebResourceError error) {
                 super.onReceivedError(view, request, error);
                 if (request.isForMainFrame()) {
+                    // Halaman offline hanya ditampilkan bila runtime cache aktif
+                    // dan belum pernah ada halaman yang berhasil dimuat.
                     boolean cached = prefs.getBoolean(KEY_FIRST_OPEN, false);
-                    if (!cached) {
-                        // Belum pernah berhasil dimuat & jaringan gagal → offline rapi
+                    if (runtimeCache && !cached) {
                         offlineView.setVisibility(View.VISIBLE);
                     }
-                    // Kalau sudah pernah, WebView akan mencoba pakai cache;
-                    // bila cache kosong pun, halaman tetap tampil dari cache.
                 }
             }
         });

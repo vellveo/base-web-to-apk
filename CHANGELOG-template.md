@@ -1,5 +1,38 @@
 # Perubahan Template Web To Apk
 
+## 2026-12-06 (2) — Dua mode cache
+
+Sekarang ada **dua tombol cache** di UI Web To Apk:
+
+1. **Cache Website (Offline)** — diunduh saat *build*. Server mengambil HTML/CSS/JS/gambar
+   lalu membungkusnya ke dalam APK. APK langsung bisa dibuka tanpa internet.
+
+2. **Cache Runtime (Simpan Saat Dibuka)** — berjalan saat *APK dipakai*.
+   - Pembukaan pertama: website dimuat dari internet (`LOAD_DEFAULT`), WebView menyimpannya.
+   - Pembukaan berikutnya: memakai cache lebih dulu (`LOAD_CACHE_ELSE_NETWORK`).
+   - Tanpa internet & belum ada cache: muncul halaman offline + tombol **Coba Lagi**.
+   - Cocok untuk website dinamis yang tidak bisa diunduh saat build.
+
+Keduanya bisa digabung: aset dibungkus ke APK, data tetap di-cache saat runtime.
+Bila **Cache Website** aktif, `sourceType` menjadi `file` sehingga **Cache Runtime
+otomatis dimatikan** (tidak relevan — aset sudah lokal).
+
+### Perubahan kode
+
+- `app/build.gradle` → `app_config.json` menulis field `runtimeCache`.
+- `MainActivity.java`:
+  - Field baru `boolean runtimeCache` dibaca dari `app_config.json`.
+  - `configureWebView()`: mode cache hanya diatur bila `runtimeCache` aktif;
+    selain itu memakai `LOAD_DEFAULT`.
+  - `onPageFinished()`: menandai `first_open_done` dan beralih ke cache-first
+    hanya bila `runtimeCache` aktif.
+  - `onReceivedError()`: halaman offline hanya tampil bila `runtimeCache` aktif
+    dan belum pernah ada halaman yang berhasil dimuat.
+- `apk-builder.js`: menerima field `runtimeCache`, memaksa `false` bila `cacheSite`
+  aktif, dan mencatat status cache di log build.
+- `index.html`: toggle baru `chkRuntimeCache` + panel penjelasan biru
+  (`runtimeCacheInfo`), ikut tersimpan di Export/Import Setting.
+
 ## 2026-12-06 — Notifikasi Firebase dihapus
 
 Firebase Cloud Messaging **dihapus sepenuhnya** dari template karena terlalu rumit
