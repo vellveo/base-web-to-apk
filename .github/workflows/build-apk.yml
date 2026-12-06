@@ -1,0 +1,89 @@
+name: Build Android APK
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [ main, master ]
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+
+      - name: Setup Android SDK
+        uses: android-actions/setup-android@v3
+        with:
+          packages: 'platforms;android-34 build-tools;34.0.0 platform-tools'
+          accept-android-sdk-licenses: true
+          log-accepted-android-sdk-licenses: false
+
+      - name: Verify SDK components
+        run: |
+          echo "ANDROID_HOME=$ANDROID_HOME"
+          echo "--- platforms ---"; ls "$ANDROID_HOME/platforms" || true
+          echo "--- build-tools ---"; ls "$ANDROID_HOME/build-tools" || true
+
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: 8.9
+
+      # Cetak environment & struktur project agar masalah konfigurasi terlihat.
+      - name: Diagnostics
+        run: |
+          echo "=== Java ==="; java -version
+          echo "=== Gradle ==="; gradle --version
+          echo "=== Struktur ==="; ls -la
+          echo "=== app/ ==="; ls -la app || true
+          echo "=== Java sources ==="; find app/src/main/java -name '*.java' || true
+          echo "=== local.properties ==="; echo "sdk.dir=$ANDROID_HOME" > local.properties; cat local.properties
+
+      # Jalankan build; kalau gagal, tampilkan HANYA bagian error penting.
+      - name: Build Release APK
+        run: |
+          set +e
+          gradle assembleRelease --no-daemon --console=plain > build.log 2>&1
+          STATUS=$?
+          echo "=== BUILD EXIT: $STATUS ==="
+          if [ $STATUS -ne 0 ]; then
+            echo ""
+            echo "########## RINGKASAN ERROR ##########"
+            grep -n -A 12 "What went wrong" build.log || echo "(tidak ada 'What went wrong')"
+            echo ""
+            echo "########## TASK YANG GAGAL ##########"
+            grep -n "FAILED" build.log || echo "(tidak ada task FAILED)"
+            echo ""
+            echo "########## ERROR KOMPILASI ##########"
+            grep -n -E "error:|symbol:|location:|\.java:[0-9]+" build.log || echo "(tidak ada error kompilasi)"
+            echo ""
+            echo "########## 60 BARIS TERAKHIR ##########"
+            tail -n 60 build.log
+            echo "####################################"
+          else
+            tail -n 25 build.log
+          fi
+          exit $STATUS
+
+      - name: Upload build log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-log
+          path: build.log
+          if-no-files-found: warn
+
+      - name: Upload APK Artifact
+        if: success()
+        uses: actions/upload-artifact@v4
+        with:
+          name: base-webview-apk
+          path: app/build/outputs/apk/release/*.apk
+          if-no-files-found: error

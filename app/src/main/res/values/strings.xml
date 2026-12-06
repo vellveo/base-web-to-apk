@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">WebToAPK</string>
+
+    <!-- Cache offline -->
+    <string name="offline_title">Tidak Ada Koneksi</string>
+    <string name="offline_message">Tidak dapat memuat halaman dan belum ada cache tersimpan. Periksa koneksi internet Anda, lalu coba lagi.</string>
+    <string name="offline_retry">Coba Lagi</string>
+</resources>
