@@ -3,13 +3,14 @@ package com.webtoapk.webview;
 import android.Manifest;
 import android.annotation.SuppressLint;
 import android.app.Activity;
-import android.app.DownloadManager;
+import android.content.ContentValues;
 import android.content.Intent;
 import android.content.SharedPreferences;
 import android.content.pm.ActivityInfo;
 import android.content.pm.PackageInfo;
 import android.content.pm.PackageManager;
 import android.graphics.Color;
+import android.media.MediaScannerConnection;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
@@ -45,8 +46,13 @@ import org.json.JSONObject;
 
 import java.io.BufferedReader;
 import java.io.File;
+import java.io.FileOutputStream;
+import java.io.IOException;
 import java.io.InputStream;
 import java.io.InputStreamReader;
+import java.io.OutputStream;
+import java.net.HttpURLConnection;
+import java.net.URL;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -402,45 +408,193 @@ public class MainActivity extends Activity {
         });
 
         webView.setDownloadListener((url, userAgent, contentDisposition, mimeType, contentLength) -> {
-            /* Android 10+ tidak lagi memakai WRITE_EXTERNAL_STORAGE untuk folder
-               Download. Dan URL seperti blob:, data:, atau localhost tidak bisa
-               diunduh lewat DownloadManager, jadi langsung dibuka di browser. */
-            if (url == null || !url.startsWith("http://") && !url.startsWith("https://")) {
-                openInExternalBrowser(Uri.parse(url == null ? "" : url));
-                return;
-            }
-
-            try {
-                DownloadManager.Request req = new DownloadManager.Request(Uri.parse(url));
-                req.setMimeType(mimeType);
-                req.addRequestHeader("User-Agent", userAgent);
-
-                /* Teruskan cookie sesi agar file yang butuh login tetap bisa diunduh. */
-                String cookies = CookieManager.getInstance().getCookie(url);
-                if (cookies != null) req.addRequestHeader("Cookie", cookies);
-
-                String fileName = URLUtil.guessFileName(url, contentDisposition, mimeType);
-                req.setTitle(fileName);
-                req.setDescription("Mengunduh dari aplikasi");
-                req.setNotificationVisibility(DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED);
-                req.setDestinationInExternalPublicDir(Environment.DIRECTORY_DOWNLOADS, fileName);
-
-                DownloadManager dm = (DownloadManager) getSystemService(DOWNLOAD_SERVICE);
-                if (dm != null) {
-                    dm.enqueue(req);
-                    Toast.makeText(this, "Mengunduh " + fileName + "...", Toast.LENGTH_SHORT).show();
-                }
-            } catch (Exception e) {
-                /* Kalau DownloadManager gagal (mis. URL aneh), coba buka di browser. */
-                try { startActivity(new Intent(Intent.ACTION_VIEW, Uri.parse(url))); } catch (Exception ignored) {}
-            }
+            handleDownloadRequest(url, userAgent, contentDisposition, mimeType);
         });
+    }
+
+    /* ------------------------------------------------------------
+       UNDUHAN
+       ------------------------------------------------------------
+       WebView Android sering menampilkan "Download unsuccessful" untuk
+       file dari aplikasi web (Content-Disposition: attachment di dalam
+       iframe). Di sini file diunduh sendiri lewat HttpURLConnection lalu
+       disimpan ke folder Download (Android 10+ memakai MediaStore),
+       sehingga hasilnya selalu berhasil dan muncul di galeri/File Manager.
+       ------------------------------------------------------------ */
+    private void handleDownloadRequest(String url, String userAgent,
+                                       String contentDisposition, String mimeType) {
+        if (url == null || url.isEmpty()) return;
+
+        /* URL non-http (blob:, data:) tidak bisa diunduh DownloadManager. */
+        if (!url.startsWith("http://") && !url.startsWith("https://")) {
+            openInExternalBrowser(Uri.parse(url));
+            return;
+        }
+
+        final String guessedName = URLUtil.guessFileName(url, contentDisposition, mimeType);
+
+        Toast.makeText(this, "Mengunduh " + guessedName + "...", Toast.LENGTH_SHORT).show();
+
+        new Thread(() -> {
+            HttpURLConnection conn = null;
+            try {
+                conn = (HttpURLConnection) new URL(url).openConnection();
+                conn.setConnectTimeout(20000);
+                conn.setReadTimeout(60000);
+                conn.setInstanceFollowRedirects(true);
+                if (userAgent != null) conn.setRequestProperty("User-Agent", userAgent);
+
+                /* Cookie sesi (vlp_tool) wajib diteruskan agar tidak 401. */
+                String cookies = CookieManager.getInstance().getCookie(url);
+                if (cookies != null && !cookies.isEmpty()) {
+                    conn.setRequestProperty("Cookie", cookies);
+                }
+
+                conn.connect();
+                int code = conn.getResponseCode();
+                if (code < 200 || code >= 300) {
+                    throw new IOException("HTTP " + code);
+                }
+
+                String fileName = guessedName;
+                String cd = conn.getHeaderField("Content-Disposition");
+                if (cd != null) {
+                    String fromHeader = URLUtil.guessFileName(url, cd, mimeType);
+                    if (fromHeader != null && !fromHeader.isEmpty()) fileName = fromHeader;
+                }
+
+                /* Tentukan MIME dari nama file akhir bila listener tidak memberi. */
+                String headerType = conn.getContentType();
+                String saveMime;
+                if (mimeType != null && !mimeType.isEmpty()) {
+                    saveMime = mimeType;
+                } else if (headerType != null && !headerType.isEmpty()
+                        && !headerType.startsWith("application/octet-stream")) {
+                    saveMime = headerType.split(";")[0].trim();
+                } else {
+                    saveMime = guessMimeFromName(fileName);
+                }
+
+                InputStream in = conn.getInputStream();
+                Uri savedUri = writeDownloadToDisk(fileName, saveMime, in);
+                in.close();
+
+                final String shownName = fileName;
+                runOnUiThread(() -> {
+                    if (savedUri != null) {
+                        Toast.makeText(this, "Tersimpan: " + shownName, Toast.LENGTH_LONG).show();
+                    } else {
+                        Toast.makeText(this, "Gagal menyimpan file", Toast.LENGTH_LONG).show();
+                    }
+                });
+            } catch (Exception e) {
+                final String msg = String.valueOf(e.getMessage());
+                runOnUiThread(() -> {
+                    Toast.makeText(this, "Unduhan gagal: " + msg, Toast.LENGTH_LONG).show();
+                    /* Cadangan terakhir: buka di browser sistem. */
+                    try {
+                        startActivity(new Intent(Intent.ACTION_VIEW, Uri.parse(url)));
+                    } catch (Exception ignored) {
+                    }
+                });
+            } finally {
+                if (conn != null) conn.disconnect();
+            }
+        }).start();
+    }
+
+    /* Simpan stream ke folder Download. Android 10+ → MediaStore (tanpa izin),
+       Android 9 ke bawah → folder Download publik dengan WRITE_EXTERNAL_STORAGE. */
+    private Uri writeDownloadToDisk(String fileName, String mimeType, InputStream in) {
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                ContentValues values = new ContentValues();
+                values.put(MediaStore.MediaColumns.DISPLAY_NAME, fileName);
+                values.put(MediaStore.MediaColumns.MIME_TYPE, mimeType);
+                values.put(MediaStore.MediaColumns.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS);
+
+                Uri collection = MediaStore.Downloads.EXTERNAL_CONTENT_URI;
+                Uri item = getContentResolver().insert(collection, values);
+                if (item == null) return null;
+
+                OutputStream out = getContentResolver().openOutputStream(item);
+                if (out == null) return null;
+                copyStream(in, out);
+                return item;
+            }
+
+            File dir = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS);
+            if (!dir.exists()) dir.mkdirs();
+            File target = uniqueFile(dir, fileName);
+            FileOutputStream out = new FileOutputStream(target);
+            copyStream(in, out);
+
+            /* Daftarkan ke MediaStore agar langsung muncul di galeri/File Manager. */
+            try {
+                MediaScannerConnection.scanFile(this,
+                        new String[]{target.getAbsolutePath()},
+                        new String[]{mimeType}, null);
+            } catch (Exception ignored) {
+            }
+            return Uri.fromFile(target);
+        } catch (Exception e) {
+            return null;
+        }
+    }
+
+    private void copyStream(InputStream in, OutputStream out) throws IOException {
+        try {
+            byte[] buffer = new byte[64 * 1024];
+            int read;
+            while ((read = in.read(buffer)) != -1) {
+                out.write(buffer, 0, read);
+            }
+            out.flush();
+        } finally {
+            try { out.close(); } catch (Exception ignored) {}
+        }
+    }
+
+    /* Hindari menimpa file yang sudah ada: nama (1).jpg, nama (2).jpg, dst. */
+    private File uniqueFile(File dir, String fileName) {
+        File file = new File(dir, fileName);
+        if (!file.exists()) return file;
+
+        int dot = fileName.lastIndexOf('.');
+        String base = dot > 0 ? fileName.substring(0, dot) : fileName;
+        String ext = dot > 0 ? fileName.substring(dot) : '';
+        for (int i = 1; i < 1000; i++) {
+            File candidate = new File(dir, base + " (" + i + ")" + ext);
+            if (!candidate.exists()) return candidate;
+        }
+        return new File(dir, System.currentTimeMillis() + ext);
+    }
+
+    private String guessMimeFromName(String name) {
+        if (name == null) return "application/octet-stream";
+        String lower = name.toLowerCase();
+        if (lower.endsWith(".jpg") || lower.endsWith(".jpeg")) return "image/jpeg";
+        if (lower.endsWith(".png")) return "image/png";
+        if (lower.endsWith(".webp")) return "image/webp";
+        if (lower.endsWith(".mp4")) return "video/mp4";
+        if (lower.endsWith(".pdf")) return "application/pdf";
+        if (lower.endsWith(".apk")) return "application/vnd.android.package-archive";
+        return "application/octet-stream";
     }
 
     private boolean handleUriNavigation(Uri uri) {
         if (uri == null) return false;
         String scheme = uri.getScheme() != null ? uri.getScheme().toLowerCase() : "";
         if ("http".equals(scheme) || "https".equals(scheme)) {
+            /* URL endpoint unduhan (file dikirim dengan Content-Disposition:
+               attachment). Navigasi ini harus ditangkap dan diunduh sendiri,
+               bukan dimuat sebagai halaman — terutama dari dalam iframe tool,
+               yang membuat WebView menampilkan "Download unsuccessful". */
+            if (isDownloadUrl(uri)) {
+                handleDownloadRequest(uri.toString(), webView.getSettings().getUserAgentString(),
+                        null, null);
+                return true;
+            }
             if (openExternalLinks && "link".equals(sourceType)) {
                 Uri home = Uri.parse(targetUrl);
                 if (home.getHost() != null && uri.getHost() != null
@@ -456,6 +610,15 @@ public class MainActivity extends Activity {
         }
         openInExternalBrowser(uri);
         return true;
+    }
+
+    /* Deteksi URL yang memang mengirim file sebagai lampiran. */
+    private boolean isDownloadUrl(Uri uri) {
+        String path = uri.getPath() != null ? uri.getPath().toLowerCase() : "";
+        if (path.startsWith("/api/tool-download/") && !path.endsWith("/ticket")) return true;
+        if (path.startsWith("/download/") || path.startsWith("/api/download/")) return true;
+        String query = uri.getQuery() != null ? uri.getQuery().toLowerCase() : "";
+        return query.contains("download=1") || query.contains("attachment=1");
     }
 
     private void openInExternalBrowser(Uri uri) {
