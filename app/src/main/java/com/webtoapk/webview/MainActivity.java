@@ -562,7 +562,7 @@ public class MainActivity extends Activity {
 
         int dot = fileName.lastIndexOf('.');
         String base = dot > 0 ? fileName.substring(0, dot) : fileName;
-        String ext = dot > 0 ? fileName.substring(dot) : '';
+        String ext = dot > 0 ? fileName.substring(dot) : "";
         for (int i = 1; i < 1000; i++) {
             File candidate = new File(dir, base + " (" + i + ")" + ext);
             if (!candidate.exists()) return candidate;
