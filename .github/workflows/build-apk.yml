@@ -72,6 +72,20 @@ jobs:
           fi
           exit $STATUS
 
+      - name: Report compile errors as annotations
+        if: failure()
+        run: |
+          # Emit Java compile errors as check annotations so they are visible
+          # without downloading artifacts.
+          grep -E "^e: |error: |\.java:[0-9]+: error" build.log | head -n 20 | while IFS= read -r line; do
+            msg=$(printf '%s' "$line" | tr '\n' ' ' | sed 's/%/%25/g' | sed 's/\r//g')
+            echo "::error title=compile::$msg"
+          done
+          grep -A 3 "What went wrong" build.log | head -n 8 | while IFS= read -r line; do
+            msg=$(printf '%s' "$line" | tr '\n' ' ' | sed 's/%/%25/g' | sed 's/\r//g')
+            echo "::error title=gradle::$msg"
+          done
+
       - name: Upload build log
         if: always()
         uses: actions/upload-artifact@v4
