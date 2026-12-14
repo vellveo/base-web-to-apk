@@ -804,7 +804,6 @@ public class MainActivity extends Activity {
     /* Deteksi URL yang memang mengirim file sebagai lampiran. */
     private boolean isDownloadUrl(Uri uri) {
         String path = uri.getPath() != null ? uri.getPath().toLowerCase() : "";
-        if (path.startsWith("/api/tool-download/") && !path.endsWith("/ticket")) return true;
         if (path.startsWith("/download/") || path.startsWith("/api/download/")) return true;
         String query = uri.getQuery() != null ? uri.getQuery().toLowerCase() : "";
         return query.contains("download=1") || query.contains("attachment=1");
