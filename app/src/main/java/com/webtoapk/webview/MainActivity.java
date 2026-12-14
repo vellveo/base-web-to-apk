@@ -16,6 +16,7 @@ import android.os.Build;
 import android.os.Bundle;
 import android.os.Environment;
 import android.provider.MediaStore;
+import android.util.Base64;
 import android.view.Gravity;
 import android.view.View;
 import android.view.ViewGroup;
@@ -24,6 +25,7 @@ import android.view.WindowInsetsController;
 import android.view.WindowManager;
 import android.webkit.CookieManager;
 import android.webkit.GeolocationPermissions;
+import android.webkit.JavascriptInterface;
 import android.webkit.PermissionRequest;
 import android.webkit.URLUtil;
 import android.webkit.ValueCallback;
@@ -56,9 +58,12 @@ import java.net.URL;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
+import java.util.UUID;
 
 public class MainActivity extends Activity {
 
@@ -77,6 +82,19 @@ public class MainActivity extends Activity {
     private PermissionRequest pendingWebPermissionRequest;
     private String pendingGeoOrigin;
     private GeolocationPermissions.Callback pendingGeoCallback;
+
+    /* Sesi tulis file bertahap dari JavaScript (blob: WebView tidak bisa
+       diunduh lewat DownloadListener). Token → sesi penyimpanan. */
+    private final Map<String, LocalDownload> localDownloads = new HashMap<>();
+
+    private static final class LocalDownload {
+        OutputStream stream;
+        File file;
+        Uri uri;
+        String name;
+        String mime;
+        long total;
+    }
 
     /* Cache runtime: dibuka pertama kali dari jaringan, lalu disimpan di
        cache WebView; pembukaan berikutnya memakai cache lebih dulu. */
@@ -322,6 +340,10 @@ public class MainActivity extends Activity {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
             CookieManager.getInstance().setAcceptThirdPartyCookies(webView, true);
         }
+
+        /* Bridge untuk tool yang memproses file di perangkat (Foto Live):
+           halaman mengirim Blob per potongan agar bisa disimpan ke Download. */
+        webView.addJavascriptInterface(new LocalDownloadBridge(), "VLPAndroid");
 
         webView.setWebViewClient(new WebViewClient() {
             @Override
@@ -580,6 +602,173 @@ public class MainActivity extends Activity {
         if (lower.endsWith(".pdf")) return "application/pdf";
         if (lower.endsWith(".apk")) return "application/vnd.android.package-archive";
         return "application/octet-stream";
+    }
+
+    /* ------------------------------------------------------------
+       JEMBATAN PENYIMPANAN BLOB (Foto Live & tool lokal)
+       ------------------------------------------------------------
+       WebView Android tidak bisa mengunduh blob: lewat DownloadListener.
+       Halaman mengirim file per potongan base64 lewat JavascriptInterface:
+         VLPAndroid.beginFile(name, mime) → token
+         VLPAndroid.appendChunk(token, base64) → true/false
+         VLPAndroid.endFile(token) → nama file tersimpan
+         VLPAndroid.abortFile(token) → batalkan
+       Potongan kecil (±256 KB) menjaga memori tetap aman untuk file besar.
+       ------------------------------------------------------------ */
+    public class LocalDownloadBridge {
+        @JavascriptInterface
+        public String beginFile(String name, String mime) {
+            return beginLocalDownload(name, mime);
+        }
+
+        @JavascriptInterface
+        public boolean appendChunk(String token, String base64) {
+            return appendLocalDownload(token, base64);
+        }
+
+        @JavascriptInterface
+        public String endFile(String token) {
+            return endLocalDownload(token);
+        }
+
+        @JavascriptInterface
+        public void abortFile(String token) {
+            abortLocalDownload(token);
+        }
+    }
+
+    private String beginLocalDownload(String name, String mime) {
+        try {
+            String safeName = sanitizeFileName(name);
+            String safeMime = (mime == null || mime.trim().isEmpty())
+                    ? "application/octet-stream" : mime;
+
+            LocalDownload session = new LocalDownload();
+            session.name = safeName;
+            session.mime = safeMime;
+
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                ContentValues values = new ContentValues();
+                values.put(MediaStore.MediaColumns.DISPLAY_NAME, safeName);
+                values.put(MediaStore.MediaColumns.MIME_TYPE, safeMime);
+                values.put(MediaStore.MediaColumns.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS);
+                values.put(MediaStore.MediaColumns.IS_PENDING, 1);
+
+                Uri item = getContentResolver().insert(
+                        MediaStore.Downloads.EXTERNAL_CONTENT_URI, values);
+                if (item == null) return "";
+
+                session.uri = item;
+                session.stream = getContentResolver().openOutputStream(item);
+                if (session.stream == null) {
+                    getContentResolver().delete(item, null, null);
+                    return "";
+                }
+            } else {
+                if (!hasPermissionGranted(Manifest.permission.WRITE_EXTERNAL_STORAGE)) return "";
+
+                File dir = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS);
+                if (!dir.exists() && !dir.mkdirs()) return "";
+
+                File target = uniqueFile(dir, safeName);
+                session.name = target.getName();
+                session.file = target;
+                session.stream = new FileOutputStream(target);
+            }
+
+            String token = UUID.randomUUID().toString();
+            synchronized (localDownloads) {
+                localDownloads.put(token, session);
+            }
+            return token;
+        } catch (Exception e) {
+            return "";
+        }
+    }
+
+    private boolean appendLocalDownload(String token, String base64) {
+        if (token == null || base64 == null) return false;
+
+        LocalDownload session;
+        synchronized (localDownloads) {
+            session = localDownloads.get(token);
+        }
+        if (session == null || session.stream == null) return false;
+
+        try {
+            byte[] data = Base64.decode(base64, Base64.DEFAULT);
+            session.stream.write(data);
+            session.total += data.length;
+            return true;
+        } catch (Exception e) {
+            return false;
+        }
+    }
+
+    private String endLocalDownload(String token) {
+        LocalDownload session;
+        synchronized (localDownloads) {
+            session = localDownloads.remove(token);
+        }
+        if (session == null) return "";
+
+        try {
+            if (session.stream != null) {
+                session.stream.flush();
+                session.stream.close();
+            }
+        } catch (Exception ignored) {
+        }
+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && session.uri != null) {
+            ContentValues values = new ContentValues();
+            values.put(MediaStore.MediaColumns.IS_PENDING, 0);
+            try {
+                getContentResolver().update(session.uri, values, null, null);
+            } catch (Exception ignored) {
+            }
+        } else if (session.file != null) {
+            try {
+                MediaScannerConnection.scanFile(this,
+                        new String[]{session.file.getAbsolutePath()},
+                        new String[]{session.mime}, null);
+            } catch (Exception ignored) {
+            }
+        }
+        return session.name;
+    }
+
+    private void abortLocalDownload(String token) {
+        LocalDownload session;
+        synchronized (localDownloads) {
+            session = localDownloads.remove(token);
+        }
+        if (session == null) return;
+
+        try {
+            if (session.stream != null) session.stream.close();
+        } catch (Exception ignored) {
+        }
+        try {
+            if (session.uri != null) {
+                getContentResolver().delete(session.uri, null, null);
+            } else if (session.file != null) {
+                //noinspection ResultOfMethodCallIgnored
+                session.file.delete();
+            }
+        } catch (Exception ignored) {
+        }
+    }
+
+    private String sanitizeFileName(String name) {
+        String base = (name == null || name.trim().isEmpty()) ? "foto-live.jpg" : name.trim();
+        base = base.replaceAll("[\\\\/:*?\"<>|\\r\\n]", "_");
+        if (base.length() > 120) {
+            int dot = base.lastIndexOf('.');
+            String ext = dot > 0 ? base.substring(dot) : "";
+            base = base.substring(0, Math.max(1, 120 - ext.length())) + ext;
+        }
+        return base;
     }
 
     private boolean handleUriNavigation(Uri uri) {
