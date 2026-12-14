@@ -46,6 +46,7 @@ import androidx.core.content.FileProvider;
 import org.json.JSONArray;
 import org.json.JSONObject;
 
+import java.io.BufferedOutputStream;
 import java.io.BufferedReader;
 import java.io.File;
 import java.io.FileOutputStream;
@@ -659,11 +660,14 @@ public class MainActivity extends Activity {
                 if (item == null) return "";
 
                 session.uri = item;
-                session.stream = getContentResolver().openOutputStream(item);
-                if (session.stream == null) {
+                OutputStream out = getContentResolver().openOutputStream(item);
+                if (out == null) {
                     getContentResolver().delete(item, null, null);
                     return "";
                 }
+                /* Buffer besar: potongan dari WebView datang per ~1 MB, jadi
+                   penulisan ke MediaStore tidak memicu banyak syscall kecil. */
+                session.stream = new BufferedOutputStream(out, 1024 * 1024);
             } else {
                 if (!hasPermissionGranted(Manifest.permission.WRITE_EXTERNAL_STORAGE)) return "";
 
@@ -673,7 +677,7 @@ public class MainActivity extends Activity {
                 File target = uniqueFile(dir, safeName);
                 session.name = target.getName();
                 session.file = target;
-                session.stream = new FileOutputStream(target);
+                session.stream = new BufferedOutputStream(new FileOutputStream(target), 1024 * 1024);
             }
 
             String token = UUID.randomUUID().toString();
